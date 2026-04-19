@@ -23,10 +23,15 @@ export async function perTenantRateLimit(
     const bucket = Math.floor(now / env.RATE_LIMIT_WINDOW_MS);
     const key = `rl:${tenant}:${bucket}`;
 
-    const count = await redis.incr(key);
-    if (count === 1) {
-        await redis.expire(key, windowSec + 1);
-    }
+    // Pipeline INCR + EXPIRE so we only pay one RTT. EXPIRE on every call is
+    // cheap on Redis and saves us from a race where the first INCR's process
+    // dies before the TTL is set, pinning the key forever.
+    const [[, countRaw]] = (await redis
+        .multi()
+        .incr(key)
+        .expire(key, windowSec + 1)
+        .exec()) as [[Error | null, number], [Error | null, number]];
+    const count = Number(countRaw);
 
     const remaining = Math.max(0, env.RATE_LIMIT_MAX - count);
     void reply.header('x-ratelimit-limit', String(env.RATE_LIMIT_MAX));
